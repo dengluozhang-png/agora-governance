@@ -393,6 +393,7 @@ class PrecedentStore:
         return self._by_id.get(decision_id)
 
     def update_weight(self, decision_id: str, weight: float) -> bool:
+        self._ensure_chain_healthy_for_write()
         p = self.get_by_id(decision_id)
         if not p:
             return False
@@ -476,6 +477,8 @@ class PrecedentStore:
             "overruled_precedents": overruled,
             "avg_weight": round(avg_w, 2),
             "chain_intact": intact,
+            "load_error": self.load_error,
+            "writable": self.load_error is None,
         }
 
 

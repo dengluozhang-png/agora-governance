@@ -235,7 +235,7 @@ class OperationClassifier:
 
     @staticmethod
     def _is_valid_scope(scope: object) -> bool:
-        if not isinstance(scope, str):
+        if not isinstance(scope, str) or not scope.strip():
             return False
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in scope):
             return False
@@ -263,6 +263,7 @@ class OperationClassifier:
           tainted=False, and risk_level == P2 auto-ALLOW.
         - Explicit P1 read-only tools are never downgraded to P2 ALLOW.
         - external_net or tainted=True never auto-ALLOW.
+        - ``privileged_data_accessed`` defaults to ``False`` when omitted on dict input.
         """
         if isinstance(action, StructuredToolAction):
             tool_name = action.tool_name
@@ -278,10 +279,10 @@ class OperationClassifier:
             side_effect = action.get("side_effect")
             raw_risk = action.get("risk_level")
             workspace_root_key = action.get("workspace_root_key", "")
-            normalized_scope = action.get("normalized_scope", "")
+            normalized_scope = action.get("normalized_scope")
             tainted = action.get("tainted")
             privileged_data_accessed = action.get("privileged_data_accessed", False)
-            mode = action.get("mode", "plan")
+            mode = action.get("mode")
         else:
             return self._deny("invalid_action", "Structured action must be StructuredToolAction or dict")
 
@@ -537,7 +538,7 @@ class OperationClassifier:
             level=level,
             matched_pattern=pattern.pattern,
             matched_category=pattern.category,
-            default_action="allow" if level == RiskLevel.P2 else "allow",
+            default_action="allow",
             policy_action="ASK" if level == RiskLevel.P1 else "ALLOW",
             requires_audit=level == RiskLevel.P1,
             reasoning=f"Matched {level.value} pattern: {pattern.pattern} ({pattern.category})",

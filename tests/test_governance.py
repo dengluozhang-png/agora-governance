@@ -320,10 +320,20 @@ def test_precedent_store_append_only_hash_chain_and_tamper_detection(tmp_path: P
     assert tampered_intact is False
     assert "Line 1" in tampered_err
 
+    # Fresh reload exercises _load()'s own entry_hash mismatch check and refuses writes.
+    fresh = PrecedentStore(str(db))
+    assert fresh.load_error is not None
+    assert "entry_hash mismatch" in fresh.load_error
+    stats = fresh.get_stats()
+    assert stats["writable"] is False
+    assert stats["load_error"] == fresh.load_error
+    with pytest.raises(RuntimeError, match="corrupted"):
+        fresh.update_weight("d1", 1.0)
+
 
 def test_structured_scope_wildcards_backslash_absolute_and_p1_preservation():
     clf = OperationClassifier()
-    for bad_scope in ("src/*", "**", "a?b", "a[0]", "..\\secret.env", "/etc/passwd", "C:/secret", "a\x00b"):
+    for bad_scope in ("", "   ", "src/*", "**", "a?b", "a[0]", "..\\secret.env", "/etc/passwd", "C:/secret", "a\x00b"):
         res = clf.classify_structured(
             StructuredToolAction(
                 workspace_root_key="/ws",
@@ -336,6 +346,38 @@ def test_structured_scope_wildcards_backslash_absolute_and_p1_preservation():
         )
         assert res.policy_action == "DENY", f"should deny {bad_scope!r}"
         assert res.level is RiskLevel.P0
+
+    # Dict inputs omitting required normalized_scope or mode must fail closed P0 / DENY.
+    for bad_dict in (
+        {
+            "workspace_root_key": "/ws",
+            "tool_name": "file_read",
+            "side_effect": "none",
+            "risk_level": "P2",
+            "tainted": False,
+            "mode": "build",
+        },
+        {
+            "workspace_root_key": "/ws",
+            "tool_name": "file_read",
+            "side_effect": "none",
+            "risk_level": "P2",
+            "normalized_scope": "   ",
+            "tainted": False,
+            "mode": "build",
+        },
+        {
+            "workspace_root_key": "/ws",
+            "tool_name": "file_read",
+            "side_effect": "none",
+            "risk_level": "P2",
+            "normalized_scope": "a.py",
+            "tainted": False,
+        },
+    ):
+        r = clf.classify_structured(bad_dict)
+        assert r.policy_action == "DENY"
+        assert r.level is RiskLevel.P0
 
     # Caller-declared P1 read-only tool MUST NOT be downgraded to P2 ALLOW.
     p1_read = clf.classify_structured(
