@@ -263,7 +263,8 @@ class OperationClassifier:
           tainted=False, and risk_level == P2 auto-ALLOW.
         - Explicit P1 read-only tools are never downgraded to P2 ALLOW.
         - external_net or tainted=True never auto-ALLOW.
-        - ``privileged_data_accessed`` defaults to ``False`` when omitted on dict input.
+        - ``privileged_data_accessed`` is required on dict input; omitted or
+          non-boolean values fail closed to P0 / DENY (matching contract Required=Yes).
         """
         if isinstance(action, StructuredToolAction):
             tool_name = action.tool_name
@@ -281,7 +282,7 @@ class OperationClassifier:
             workspace_root_key = action.get("workspace_root_key", "")
             normalized_scope = action.get("normalized_scope")
             tainted = action.get("tainted")
-            privileged_data_accessed = action.get("privileged_data_accessed", False)
+            privileged_data_accessed = action.get("privileged_data_accessed")
             mode = action.get("mode")
         else:
             return self._deny("invalid_action", "Structured action must be StructuredToolAction or dict")

@@ -355,6 +355,7 @@ def test_structured_scope_wildcards_backslash_absolute_and_p1_preservation():
             "side_effect": "none",
             "risk_level": "P2",
             "tainted": False,
+            "privileged_data_accessed": False,
             "mode": "build",
         },
         {
@@ -363,6 +364,41 @@ def test_structured_scope_wildcards_backslash_absolute_and_p1_preservation():
             "side_effect": "none",
             "risk_level": "P2",
             "normalized_scope": "   ",
+            "tainted": False,
+            "privileged_data_accessed": False,
+            "mode": "build",
+        },
+        {
+            "workspace_root_key": "/ws",
+            "tool_name": "file_read",
+            "side_effect": "none",
+            "risk_level": "P2",
+            "normalized_scope": "a.py",
+            "tainted": False,
+            "privileged_data_accessed": False,
+        },
+    ):
+        r = clf.classify_structured(bad_dict)
+        assert r.policy_action == "DENY"
+        assert r.level is RiskLevel.P0
+
+    # Dict inputs omitting or passing non-bool privileged_data_accessed must fail closed P0 / DENY.
+    for bad_priv_dict in (
+        {
+            "workspace_root_key": "/ws",
+            "tool_name": "file_read",
+            "side_effect": "none",
+            "risk_level": "P2",
+            "normalized_scope": "a.py",
+            "tainted": False,
+            "mode": "build",
+        },
+        {
+            "workspace_root_key": "/ws",
+            "tool_name": "web_fetch",
+            "side_effect": "external_net",
+            "risk_level": "P1",
+            "normalized_scope": "https://example.com",
             "tainted": False,
             "mode": "build",
         },
@@ -373,11 +409,30 @@ def test_structured_scope_wildcards_backslash_absolute_and_p1_preservation():
             "risk_level": "P2",
             "normalized_scope": "a.py",
             "tainted": False,
+            "privileged_data_accessed": "yes",
+            "mode": "build",
         },
     ):
-        r = clf.classify_structured(bad_dict)
+        r = clf.classify_structured(bad_priv_dict)
         assert r.policy_action == "DENY"
         assert r.level is RiskLevel.P0
+
+    # Explicit False/True privileged_data_accessed keeps expected external_net behavior.
+    ext_base = {
+        "workspace_root_key": "/ws",
+        "tool_name": "web_fetch",
+        "side_effect": "external_net",
+        "risk_level": "P1",
+        "normalized_scope": "https://example.com",
+        "tainted": False,
+        "mode": "build",
+    }
+    ext_false = clf.classify_structured({**ext_base, "privileged_data_accessed": False})
+    assert ext_false.policy_action == "ASK"
+    assert ext_false.level is RiskLevel.P1
+    ext_true = clf.classify_structured({**ext_base, "privileged_data_accessed": True})
+    assert ext_true.policy_action == "SHIELD_THEN_ASK"
+    assert ext_true.level is RiskLevel.P0
 
     # Caller-declared P1 read-only tool MUST NOT be downgraded to P2 ALLOW.
     p1_read = clf.classify_structured(
