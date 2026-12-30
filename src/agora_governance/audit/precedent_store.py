@@ -17,11 +17,72 @@ import json
 import math
 import os
 import re
+import stat
+import threading
+import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 GENESIS_HASH = "0" * 64
+_LOCK_TIMEOUT_S = 10.0
+_LOCK_POLL_INTERVAL_S = 0.005
+
+
+@contextmanager
+def _exclusive_file_lock(lock_path: str, timeout_s: float = _LOCK_TIMEOUT_S) -> Iterator[None]:
+    """Acquire an exclusive cross-process sidecar file lock (POSIX flock / Windows msvcrt)."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    locked = False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Refusing non-regular lock file {lock_path!r}")
+        deadline = time.monotonic() + timeout_s
+        if fcntl is not None:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring lock {lock_path!r}") from None
+                    time.sleep(_LOCK_POLL_INTERVAL_S)
+        elif msvcrt is not None:  # pragma: no cover - Windows only
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring lock {lock_path!r}") from None
+                    time.sleep(_LOCK_POLL_INTERVAL_S)
+        yield
+    finally:
+        if locked:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover - Windows only
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        os.close(fd)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _REQUIRED_PRECEDENT_FIELDS = (
     "decision_id",
@@ -138,11 +199,14 @@ class PrecedentStore:
 
     def __init__(self, db_path: str = "precedents.jsonl"):
         self.db_path = db_path
+        self._lock_path = f"{db_path}.lock"
+        self._thread_lock = threading.RLock()
         self.precedents: List[Precedent] = []
         self._by_id: Dict[str, Precedent] = {}
         self._idf: Dict[str, float] = {}
         self._doc_vectors: List[Dict[str, float]] = []
         self._last_hash: str = GENESIS_HASH
+        self._loaded_sig: Optional[Tuple[int, int, int]] = None
         self.load_error: Optional[str] = None
 
         db_dir = os.path.dirname(db_path)
@@ -151,20 +215,54 @@ class PrecedentStore:
 
         self._load()
 
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        with self._thread_lock, _exclusive_file_lock(self._lock_path):
+            yield
+
+    def _disk_sig(self) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = os.stat(self.db_path)
+            return (st.st_ino, st.st_size, st.st_mtime_ns)
+        except FileNotFoundError:
+            return None
+
+    def _sync_from_disk_locked(self) -> None:
+        """Reload the hash chain when another process modified or created db_path."""
+        cur_sig = self._disk_sig()
+        if cur_sig != self._loaded_sig:
+            self._load_unlocked()
+
     def _ensure_chain_healthy_for_write(self) -> None:
         if self.load_error is not None:
             raise RuntimeError(f"Refusing to append to corrupted precedent chain: {self.load_error}")
 
-    def _append_event(self, payload: Dict) -> str:
-        """Append a single hash-chained JSONL event without rewriting history."""
+    def _append_event_locked(self, payload: Dict) -> str:
+        """Append a single hash-chained JSONL event under active lock and fsync to disk."""
         self._ensure_chain_healthy_for_write()
         entry = dict(payload)
         entry["prev_hash"] = self._last_hash
         entry["entry_hash"] = _compute_entry_hash(entry)
-        with open(self.db_path, "a", encoding="utf-8") as f:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.db_path, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(_canonical_json(entry) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
         self._last_hash = entry["entry_hash"]
+        self._loaded_sig = self._disk_sig()
         return self._last_hash
+
+    def _open_read_regular(self):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.db_path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"Refusing non-regular precedent store file {self.db_path!r}")
+        except Exception:
+            os.close(fd)
+            raise
+        return os.fdopen(fd, "r", encoding="utf-8")
 
     def _apply_record(self, data: Dict) -> None:
         event = data.get("event", "add_precedent")
@@ -199,11 +297,22 @@ class PrecedentStore:
                 p.overruled = True
 
     def _load(self) -> None:
+        with self._locked():
+            self._load_unlocked()
+
+    def _load_unlocked(self) -> None:
+        self.precedents = []
+        self._by_id = {}
+        self._idf = {}
+        self._doc_vectors = []
+        self._last_hash = GENESIS_HASH
+        self.load_error = None
         if not os.path.exists(self.db_path):
+            self._loaded_sig = None
             return
         expected_prev = GENESIS_HASH
         try:
-            with open(self.db_path, "r", encoding="utf-8") as f:
+            with self._open_read_regular() as f:
                 for line_no, raw in enumerate(f, start=1):
                     line = raw.strip()
                     if not line:
@@ -244,6 +353,7 @@ class PrecedentStore:
         except (OSError, UnicodeDecodeError) as exc:
             self.load_error = f"Failed to read precedent store: {exc}"
         self._last_hash = expected_prev
+        self._loaded_sig = self._disk_sig()
         self._build_index()
 
     def verify_chain(self) -> Tuple[bool, Optional[str]]:
@@ -254,39 +364,40 @@ class PrecedentStore:
             (True, None) if intact (or file does not exist yet), else
             (False, reason_string) describing the first broken entry.
         """
-        if not os.path.exists(self.db_path):
+        with self._locked():
+            if not os.path.lexists(self.db_path):
+                return True, None
+            expected_prev = GENESIS_HASH
+            try:
+                with self._open_read_regular() as f:
+                    for line_no, raw in enumerate(f, start=1):
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            return False, f"Line {line_no}: invalid JSON ({exc})"
+                        if not isinstance(data, dict):
+                            return False, f"Line {line_no}: entry must be a JSON object"
+                        prev_hash = data.get("prev_hash")
+                        entry_hash = data.get("entry_hash")
+                        if not isinstance(prev_hash, str) or not _HEX64_RE.match(prev_hash):
+                            return False, f"Line {line_no}: missing or invalid prev_hash"
+                        if prev_hash != expected_prev:
+                            return False, f"Line {line_no}: prev_hash mismatch (chain broken)"
+                        if not isinstance(entry_hash, str) or not _HEX64_RE.match(entry_hash):
+                            return False, f"Line {line_no}: missing or invalid entry_hash"
+                        try:
+                            recomputed = _compute_entry_hash(data)
+                        except ValueError as exc:
+                            return False, f"Line {line_no}: non-canonical payload ({exc})"
+                        if entry_hash != recomputed:
+                            return False, f"Line {line_no}: entry_hash mismatch (content tampered)"
+                        expected_prev = entry_hash
+            except (OSError, UnicodeDecodeError) as exc:
+                return False, f"Failed to read precedent store: {exc}"
             return True, None
-        expected_prev = GENESIS_HASH
-        try:
-            with open(self.db_path, "r", encoding="utf-8") as f:
-                for line_no, raw in enumerate(f, start=1):
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    try:
-                        data = json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        return False, f"Line {line_no}: invalid JSON ({exc})"
-                    if not isinstance(data, dict):
-                        return False, f"Line {line_no}: entry must be a JSON object"
-                    prev_hash = data.get("prev_hash")
-                    entry_hash = data.get("entry_hash")
-                    if not isinstance(prev_hash, str) or not _HEX64_RE.match(prev_hash):
-                        return False, f"Line {line_no}: missing or invalid prev_hash"
-                    if prev_hash != expected_prev:
-                        return False, f"Line {line_no}: prev_hash mismatch (chain broken)"
-                    if not isinstance(entry_hash, str) or not _HEX64_RE.match(entry_hash):
-                        return False, f"Line {line_no}: missing or invalid entry_hash"
-                    try:
-                        recomputed = _compute_entry_hash(data)
-                    except ValueError as exc:
-                        return False, f"Line {line_no}: non-canonical payload ({exc})"
-                    if entry_hash != recomputed:
-                        return False, f"Line {line_no}: entry_hash mismatch (content tampered)"
-                    expected_prev = entry_hash
-        except (OSError, UnicodeDecodeError) as exc:
-            return False, f"Failed to read precedent store: {exc}"
-        return True, None
 
     def _build_index(self) -> None:
         if not self.precedents:
@@ -309,33 +420,36 @@ class PrecedentStore:
 
     def add(self, precedent: Precedent) -> str:
         """Append a precedent onto the hash chain and update the in-memory index."""
-        if precedent.decision_id in self._by_id:
-            raise ValueError(f"Duplicate decision_id: {precedent.decision_id!r}")
-        payload = asdict(precedent)
-        payload["event"] = "add_precedent"
-        payload.pop("prev_hash", None)
-        payload.pop("entry_hash", None)
+        with self._locked():
+            self._sync_from_disk_locked()
+            if precedent.decision_id in self._by_id:
+                raise ValueError(f"Duplicate decision_id: {precedent.decision_id!r}")
+            payload = asdict(precedent)
+            payload["event"] = "add_precedent"
+            payload.pop("prev_hash", None)
+            payload.pop("entry_hash", None)
 
-        prev_hash = self._last_hash
-        entry_hash = self._append_event(payload)
-        precedent.prev_hash = prev_hash
-        precedent.entry_hash = entry_hash
+            prev_hash = self._last_hash
+            entry_hash = self._append_event_locked(payload)
+            precedent.prev_hash = prev_hash
+            precedent.entry_hash = entry_hash
 
-        self.precedents.append(precedent)
-        self._by_id[precedent.decision_id] = precedent
-        self._build_index()
-        return entry_hash
+            self.precedents.append(precedent)
+            self._by_id[precedent.decision_id] = precedent
+            self._build_index()
+            return entry_hash
 
     def find_conflicts(self, category: str) -> List[Precedent]:
         """
         Return active (non-overruled) precedents in ``category`` when both
         approved=True and approved=False exist, signaling mandatory escalation.
         """
-        active = [p for p in self._by_id.values() if p.category == category and not p.overruled]
-        outcomes = {bool(p.approved) for p in active}
-        if len(outcomes) > 1:
-            return active
-        return []
+        with self._thread_lock:
+            active = [p for p in self._by_id.values() if p.category == category and not p.overruled]
+            outcomes = {bool(p.approved) for p in active}
+            if len(outcomes) > 1:
+                return active
+            return []
 
     def search(
         self,
@@ -345,124 +459,134 @@ class PrecedentStore:
         *,
         include_overruled: bool = False,
     ) -> List[Dict]:
-        if not self.precedents:
-            return []
+        with self._thread_lock:
+            if not self.precedents:
+                return []
 
-        query_tokens = _tokenize(query)
+            query_tokens = _tokenize(query)
 
-        if not self._idf:
+            if not self._idf:
+                results = []
+                query_lower = query.lower()
+                for p in self.precedents:
+                    if p.overruled and not include_overruled:
+                        continue
+                    text = f"{p.reasoning} {' '.join(p.tags)} {p.description}".lower()
+                    if query_lower in text or any(t in text for t in query_tokens):
+                        results.append(
+                            {
+                                "precedent": p,
+                                "similarity": 0.5,
+                                "weight": p.precedent_weight,
+                            }
+                        )
+                results.sort(key=lambda x: x["weight"], reverse=True)
+                return results[:top_k]
+
+            query_tf = _compute_tf(query_tokens)
+            query_vec = _tfidf_vector(query_tf, self._idf)
+
             results = []
-            query_lower = query.lower()
-            for p in self.precedents:
+            for idx, doc_vec in enumerate(self._doc_vectors):
+                p = self.precedents[idx]
                 if p.overruled and not include_overruled:
                     continue
-                text = f"{p.reasoning} {' '.join(p.tags)} {p.description}".lower()
-                if query_lower in text or any(t in text for t in query_tokens):
+                sim = _cosine_sim(query_vec, doc_vec)
+                if sim >= threshold:
                     results.append(
                         {
                             "precedent": p,
-                            "similarity": 0.5,
+                            "similarity": float(sim),
                             "weight": p.precedent_weight,
                         }
                     )
-            results.sort(key=lambda x: x["weight"], reverse=True)
+
+            results.sort(key=lambda x: (x["similarity"], x["weight"]), reverse=True)
             return results[:top_k]
 
-        query_tf = _compute_tf(query_tokens)
-        query_vec = _tfidf_vector(query_tf, self._idf)
-
-        results = []
-        for idx, doc_vec in enumerate(self._doc_vectors):
-            p = self.precedents[idx]
-            if p.overruled and not include_overruled:
-                continue
-            sim = _cosine_sim(query_vec, doc_vec)
-            if sim >= threshold:
-                results.append(
-                    {
-                        "precedent": p,
-                        "similarity": float(sim),
-                        "weight": p.precedent_weight,
-                    }
-                )
-
-        results.sort(key=lambda x: (x["similarity"], x["weight"]), reverse=True)
-        return results[:top_k]
-
     def get_by_id(self, decision_id: str) -> Optional[Precedent]:
-        return self._by_id.get(decision_id)
+        with self._thread_lock:
+            return self._by_id.get(decision_id)
 
     def update_weight(self, decision_id: str, weight: float) -> bool:
-        p = self.get_by_id(decision_id)
-        if not p:
-            return False
-        clamped = _validate_finite_weight(weight)
-        self._append_event(
-            {
-                "event": "update_weight",
-                "decision_id": decision_id,
-                "precedent_weight": clamped,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        p.precedent_weight = clamped
-        return True
-
-    def increment_citation(self, decision_id: str) -> bool:
-        p = self.get_by_id(decision_id)
-        if not p:
-            return False
-        next_count = p.citation_count + 1
-        old_count = p.citation_count
-        p.citation_count = next_count
-        next_weight = _validate_finite_weight(_calculate_weight(p))
-        try:
-            self._append_event(
+        with self._locked():
+            self._sync_from_disk_locked()
+            p = self.get_by_id(decision_id)
+            if not p:
+                return False
+            clamped = _validate_finite_weight(weight)
+            self._append_event_locked(
                 {
-                    "event": "increment_citation",
+                    "event": "update_weight",
                     "decision_id": decision_id,
-                    "citation_count": next_count,
-                    "precedent_weight": next_weight,
+                    "precedent_weight": clamped,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
             )
-        except Exception:
-            p.citation_count = old_count
-            raise
-        p.precedent_weight = next_weight
-        return True
+            p.precedent_weight = clamped
+            return True
+
+    def increment_citation(self, decision_id: str) -> bool:
+        with self._locked():
+            self._sync_from_disk_locked()
+            p = self.get_by_id(decision_id)
+            if not p:
+                return False
+            next_count = p.citation_count + 1
+            old_count = p.citation_count
+            p.citation_count = next_count
+            next_weight = _validate_finite_weight(_calculate_weight(p))
+            try:
+                self._append_event_locked(
+                    {
+                        "event": "increment_citation",
+                        "decision_id": decision_id,
+                        "citation_count": next_count,
+                        "precedent_weight": next_weight,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+            except Exception:
+                p.citation_count = old_count
+                raise
+            p.precedent_weight = next_weight
+            return True
 
     def mark_as_precedent(self, decision_id: str, weight: float = 1.0) -> bool:
-        p = self.get_by_id(decision_id)
-        if not p:
-            return False
-        clamped = _validate_finite_weight(weight)
-        self._append_event(
-            {
-                "event": "mark_as_precedent",
-                "decision_id": decision_id,
-                "precedent_weight": clamped,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        p.precedent = True
-        p.precedent_weight = clamped
-        return True
+        with self._locked():
+            self._sync_from_disk_locked()
+            p = self.get_by_id(decision_id)
+            if not p:
+                return False
+            clamped = _validate_finite_weight(weight)
+            self._append_event_locked(
+                {
+                    "event": "mark_as_precedent",
+                    "decision_id": decision_id,
+                    "precedent_weight": clamped,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            p.precedent = True
+            p.precedent_weight = clamped
+            return True
 
     def overrule(self, decision_id: str, reason: str = "") -> bool:
-        p = self.get_by_id(decision_id)
-        if not p:
-            return False
-        self._append_event(
-            {
-                "event": "overrule",
-                "decision_id": decision_id,
-                "reason": reason,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        p.overruled = True
-        return True
+        with self._locked():
+            self._sync_from_disk_locked()
+            p = self.get_by_id(decision_id)
+            if not p:
+                return False
+            self._append_event_locked(
+                {
+                    "event": "overrule",
+                    "decision_id": decision_id,
+                    "reason": reason,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            p.overruled = True
+            return True
 
     def get_stats(self) -> Dict:
         total = len(self.precedents)
